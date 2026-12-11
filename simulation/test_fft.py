@@ -16,6 +16,9 @@ import numpy as np
 import pandas as pd
 from scipy.signal import find_peaks
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from analytics.metrics import hr_motion_compensated  # noqa: E402
+
 # --- Analysis band ---------------------------------------------------------
 # 0.5-5.0 Hz covers 30-300 BPM / SPM: every physiologically plausible heart
 # rate and running cadence, while excluding DC drift and high-frequency noise.
@@ -23,11 +26,11 @@ BAND_LO, BAND_HI = 0.5, 5.0
 
 SPRINT_START, SPRINT_END = 20.0, 35.0   # known high-intensity window (s)
 
-# IMU (I2C 0x6a/0x6b) is offline. While False, the accelerometer cadence
-# reference -- and with it the motion-artifact labelling -- is skipped, and
-# the strongest in-band peak is reported as the heart rate. Set back to True
-# once the IMU is restored.
-IMU_ENABLED = False
+# LSM6DS3 IMU restored. Set False to see the IMU-less behaviour: the
+# accelerometer cadence reference -- and with it the motion-artifact labelling
+# and cancellation -- is skipped, and the strongest in-band peak is reported
+# as the heart rate.
+IMU_ENABLED = True
 
 # --- Light-surface palette (validated: all-pairs CVD dE 9.2, normal 24.0) ---
 SURFACE = "#fcfcfb"
@@ -156,6 +159,27 @@ def report(peak_freqs, peak_mags, labels, accel_cadence):
               f"cadence as the heart rate.")
 
 
+def report_cancellation(df, fs, use_imu):
+    """Run the live pipeline's cancellation on the sprint window.
+
+    Same function run_pipeline.py calls every second on the Pi, so this is
+    the laptop check that the real filter recovers the pulse.
+    """
+    window = (df["timestamp"] >= SPRINT_START) & (df["timestamp"] < SPRINT_END)
+    ppg = df.loc[window, "ppg_raw"].values
+    accel = df.loc[window, "accel_z"].values if use_imu else None
+    r = hr_motion_compensated(ppg, accel, fs)
+
+    print(f"\nMotion-artifact cancellation on the {SPRINT_START:.0f}-{SPRINT_END:.0f}s sprint:")
+    print(f"  raw strongest peak ......  {r['hr_bpm_raw']:6.1f} BPM")
+    if r["motion_hz"]:
+        notched = ", ".join(f"{f:.2f} Hz" for f in r["motion_hz"])
+        print(f"  notched (from accel) ....  {notched} (+ 2nd harmonics)")
+    else:
+        print("  notched ..................  nothing (no IMU motion reference)")
+    print(f"  compensated heart rate ..  {r['hr_bpm']:6.1f} BPM")
+
+
 def style_axis(ax, title, xlabel, ylabel):
     """Recessive chrome: hairline y-grid, no top/right spines, muted ticks."""
     ax.set_facecolor(SURFACE)
@@ -253,6 +277,7 @@ def main():
     accel_cadence = cadence_from_accelerometer(df, fs) if use_imu else None
     labels = classify_peaks(peak_freqs, peak_mags, accel_cadence)
     report(peak_freqs, peak_mags, labels, accel_cadence)
+    report_cancellation(df, fs, use_imu)
 
     # --- Figure ------------------------------------------------------------
     n_panels = 3 if use_imu else 2
